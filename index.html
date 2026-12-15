@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<title>The Choicer Voicer</title>
+        <script>
+// ---- Visible diagnostics: show problems on screen instead of a black page ----
+(function () {
+	function showDiag(msg) {
+		var d = document.getElementById('diag');
+		if (!d) {
+			d = document.createElement('div');
+			d.id = 'diag';
+			d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#5b3943;color:#fff;font:14px/1.4 sans-serif;padding:12px 16px;white-space:pre-wrap;';
+			(document.body || document.documentElement).appendChild(d);
+		}
+		d.textContent += (d.textContent ? '\n' : '') + msg;
+	}
+	window.__showDiag = showDiag;
+	window.addEventListener('error', function (e) {
+		var t = e.target;
+		if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) {
+			showDiag('Failed to load: ' + (t.src || t.href) + '\nMake sure this file is in the same folder as the HTML.');
+		} else if (e.message && e.message !== 'undefined') {
+			showDiag('Error: ' + e.message);
+		}
+	}, true);
+	window.addEventListener('unhandledrejection', function (e) {
+		if (e.reason === undefined || e.reason === null) return; // harmless engine noise
+		if (e.reason && /ServiceWorker/i.test(String(e.reason.message || e.reason))) return; // not available on file://, not needed
+		showDiag('Error: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
+	});
+})();
+
+
+// ---- Local mode: when opened straight from disk (file://), let the player pick the game folder ----
+(function () {
+	window.__localFiles = null;
+	window.__findLocal = function (name) {
+		if (!window.__localFiles) return null;
+		const alt = name.replace(/\./g, '_').replace(/_(\d{3})$/, '.$1').replace(/_js$/, '.js');
+		return window.__localFiles[name] || window.__localFiles[alt] || null;
+	};
+	// Audio worklets can't load from file://, so feed them from the picked files instead.
+	if (typeof AudioWorklet !== 'undefined') {
+		const origAdd = AudioWorklet.prototype.addModule;
+		AudioWorklet.prototype.addModule = async function (url, opts) {
+			const name = String(url).split('?')[0].split('/').pop();
+			const f = window.__findLocal(name) || window.__findLocal(name.replace(/\./g, '_').replace(/_js$/, '.js'));
+			if (f) {
+				// blob: URLs are rejected from file:// pages, so use a data: URL instead.
+				url = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(await f.text());
+			}
+			return origAdd.call(this, url, opts);
+		};
+	}
+	window.__needLocalPick = location.protocol === 'file:';
+	window.__localReady = new Promise(function (resolve) { window.__localResolve = resolve; });
+
+	window.__buildPicker = function () {
+		const wrap = document.createElement('div');
+		wrap.style.cssText = 'position:fixed;inset:0;z-index:99998;background:#242424;color:#fff;font:16px/1.5 sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;';
+		wrap.innerHTML = '<h2 style="margin:0 0 8px">The Choicer Voicer</h2>' +
+			'<p style="max-width:34em;margin:0 0 20px">This page is running straight from your computer, so it needs your permission to read the game files. Select the game folder (the one containing index.js and the .pck / .wasm files). Nothing is uploaded anywhere.</p>' +
+			'<button id="pickFolder" style="font-size:18px;padding:12px 24px;border-radius:8px;border:0;background:#4a90d9;color:#fff;cursor:pointer">Select game folder</button>' +
+			'<p style="margin:16px 0 6px;opacity:.8">Folder picker not working? Select all the game files instead:</p>' +
+			'<button id="pickFiles" style="font-size:14px;padding:8px 16px;border-radius:8px;border:1px solid #888;background:transparent;color:#fff;cursor:pointer">Select files</button>' +
+			'<p id="pickMsg" style="margin-top:16px;color:#f0a0a0"></p>';
+		document.body.appendChild(wrap);
+		function handle(list) {
+			const map = {};
+			for (const f of list) map[f.name] = f;
+			const need = ['index.pck.000', 'index.wasm.000'];
+			const missing = need.filter(function (n) { return !map[n] && !map[n.replace(/\./g, '_').replace(/_(\d{3})$/, '.$1')]; });
+			if (missing.length) {
+				wrap.querySelector('#pickMsg').textContent = 'Could not find the game files in that selection (missing ' + missing.join(', ') + '). Please pick the folder that holds index.pck.000, index.wasm.000 etc.';
+				return;
+			}
+			window.__localFiles = map;
+			wrap.remove();
+			window.__localResolve();
+		}
+		function pick(dir) {
+			const i = document.createElement('input');
+			i.type = 'file';
+			if (dir) { i.webkitdirectory = true; } else { i.multiple = true; }
+			i.style.display = 'none';
+			document.body.appendChild(i);
+			i.addEventListener('change', function () { const l = Array.from(i.files || []); i.remove(); if (l.length) handle(l); });
+			i.click();
+		}
+		wrap.querySelector('#pickFolder').onclick = function () { pick(true); };
+		wrap.querySelector('#pickFiles').onclick = function () { pick(false); };
+	};
+})();
+
+// ---- Voice pack import ----
+// The game's "Open Game Folder" button calls window.loadCustomVoicePack() in the browser build.
+// A voice pack is just a folder inside the game's save area (user://game/packs_voice/<Pack Name>/),
+// and the game re-scans that folder every time a voice pack screen opens. So importing a pack means:
+//   1. read the .zip chosen by the player,
+//   2. write its files into that folder in the game's virtual disk (engine.copyToFS),
+//   3. also save them to the browser's IndexedDB so they are still there after a reload.
+(function () {
+	// user://game for this project (it uses a custom user dir, "YeahMaybe/ChoicerVoicer").
+	// Only a fallback: the real path is learned from the game itself whenever possible (see below).
+	const GAME_DIR_FALLBACK = '/userfs/YeahMaybe/ChoicerVoicer/game';
+	const IDB_NAME = '/userfs', IDB_STORE = 'FILE_DATA', IDB_VERSION = 21; // what the engine's IDBFS uses
+	const AUDIO_RE = /\.(wav|mp3|ogg)$/i;
+	const JUNK_RE = /(^|\/)(__MACOSX|\.DS_Store|Thumbs\.db|desktop\.ini)(\/|$)|(^|\/)\._[^/]*$/i;
+
+	// ---- small on-screen messages (the game canvas has no way to show our progress) ----
+	let toastEl = null, toastTimer = 0;
+	function toast(msg, kind, autoHideMs) {
+		if (!toastEl) {
+			toastEl = document.createElement('div');
+			toastEl.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:99999;max-width:min(92vw,640px);' +
+				'padding:12px 18px;border-radius:10px;color:#fff;font:15px/1.45 sans-serif;white-space:pre-wrap;cursor:pointer;' +
+				'box-shadow:0 4px 18px rgba(0,0,0,.45);';
+			toastEl.title = 'Click to dismiss';
+			toastEl.addEventListener('click', function () { toastEl.style.display = 'none'; });
+			document.body.appendChild(toastEl);
+		}
+		clearTimeout(toastTimer);
+		toastEl.style.background = kind === 'error' ? '#8a3340' : kind === 'ok' ? '#2f6b46' : '#34495e';
+		toastEl.textContent = msg;
+		toastEl.style.display = 'block';
+		if (autoHideMs) toastTimer = setTimeout(function () { toastEl.style.display = 'none'; }, autoHideMs);
+	}
+
+	// ---- find where the game keeps user://game ----
+	// In a browser, the game's "open folder" action becomes window.open('/userfs/.../game'), which is
+	// useless (there is no folder to open), so we swallow it and remember the path it contains.
+	let capturedGameDir = null;
+	const nativeOpen = window.open;
+	window.open = function (url) {
+		const s = url == null ? '' : String(url);
+		if (/^\/userfs\//.test(s)) {
+			capturedGameDir = s.replace(/\/+$/, '');
+			return null;
+		}
+		return nativeOpen.apply(window, arguments);
+	};
+
+	function openDB() {
+		return new Promise(function (resolve, reject) {
+			if (!window.indexedDB) return reject(new Error('browser storage (IndexedDB) is not available'));
+			const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
+			req.onupgradeneeded = function (e) { // same schema the engine's IDBFS creates
+				const db = e.target.result, tx = e.target.transaction;
+				const store = db.objectStoreNames.contains(IDB_STORE) ? tx.objectStore(IDB_STORE) : db.createObjectStore(IDB_STORE);
+				if (!store.indexNames.contains('timestamp')) store.createIndex('timestamp', 'timestamp', { unique: false });
+			};
+			req.onsuccess = function () { resolve(req.result); };
+			req.onerror = function () { reject(req.error || new Error('could not open browser storage')); };
+		});
+	}
+
+	// Second-best way to find the game folder: look at where the game already saved its default packs.
+	async function discoverGameDirFromStorage() {
+		const db = await openDB();
+		try {
+			const keys = await new Promise(function (resolve, reject) {
+				const r = db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).getAllKeys();
+				r.onsuccess = function () { resolve(r.result); };
+				r.onerror = function () { reject(r.error); };
+			});
+			const marker = '/game/packs_voice/';
+			for (const k of keys) {
+				const i = String(k).indexOf(marker);
+				if (i > 0) return String(k).slice(0, i) + '/game';
+			}
+			return null;
+		} finally { db.close(); }
+	}
+
+	// Save files so they survive a page reload. This writes records in exactly the shape the engine's
+	// IDBFS expects (files AND every parent folder), because it loads them back on the next start.
+	async function persistFiles(items) {
+		const db = await openDB();
+		try {
+			await new Promise(function (resolve, reject) {
+				const tx = db.transaction(IDB_STORE, 'readwrite');
+				const store = tx.objectStore(IDB_STORE);
+				tx.oncomplete = function () { resolve(); };
+				tx.onabort = tx.onerror = function () { reject(tx.error || new Error('browser storage write failed')); };
+				const dirs = new Set();
+				for (const it of items) {
+					const parts = it.path.split('/'); // ['', 'userfs', 'YeahMaybe', ..., 'file.wav']
+					for (let i = 3; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
+					store.put({ timestamp: new Date(), mode: 33206, contents: it.data }, it.path);
+				}
+				dirs.forEach(function (d) {
+					store.getKey(d).onsuccess = function (e) {
+						if (e.target.result === undefined) store.put({ timestamp: new Date(), mode: 16895 }, d);
+					};
+				});
+			});
+		} finally { db.close(); }
+	}
+
+	// ---- minimal .zip reader (no external library, works offline) ----
+	function makeEntry(file, m) {
+		return {
+			name: m.name,
+			isDir: m.name.charAt(m.name.length - 1) === '/',
+			read: async function () {
+				if (m.flags & 1) throw new Error('"' + m.name + '" is password-protected.');
+				if (m.csize === 0xffffffff || m.usize === 0xffffffff || m.lho === 0xffffffff) throw new Error('ZIP64 archives are not supported. Please re-zip the pack normally.');
+				if (m.csize === 0) return new Uint8Array(0);
+				const lh = new DataView(await file.slice(m.lho, m.lho + 30).arrayBuffer());
+				if (lh.getUint32(0, true) !== 0x04034b50) throw new Error('the zip file looks damaged.');
+				const start = m.lho + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+				const blob = file.slice(start, start + m.csize);
+				if (m.method === 0) return new Uint8Array(await blob.arrayBuffer());
+				if (m.method === 8) return new Uint8Array(await new Response(blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+				throw new Error('"' + m.name + '" uses an unsupported compression method (' + m.method + ').');
+			}
+		};
+	}
+
+	async function readZip(file) {
+		if (typeof DecompressionStream === 'undefined') throw new Error('this browser is too old to open zip files. Please update Chrome.');
+		const size = file.size;
+		if (size < 22) throw new Error('this is not a valid .zip file.');
+		const tailLen = Math.min(size, 22 + 65535);
+		const tail = new DataView(await file.slice(size - tailLen, size).arrayBuffer());
+		let p = -1;
+		for (let i = tailLen - 22; i >= 0; i--) {
+			if (tail.getUint32(i, true) === 0x06054b50) { p = i; break; }
+		}
+		if (p < 0) throw new Error('this is not a valid .zip file.');
+		const total = tail.getUint16(p + 10, true), cdSize = tail.getUint32(p + 12, true), cdOff = tail.getUint32(p + 16, true);
+		if (total === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff) throw new Error('ZIP64 archives are not supported. Please re-zip the pack normally.');
+		const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer());
+		const dec = new TextDecoder('utf-8');
+		const entries = [];
+		let o = 0;
+		for (let i = 0; i < total; i++) {
+			if (o + 46 > cd.byteLength || cd.getUint32(o, true) !== 0x02014b50) throw new Error('the zip file looks damaged.');
+			const nlen = cd.getUint16(o + 28, true), xlen = cd.getUint16(o + 30, true), clen = cd.getUint16(o + 32, true);
+			entries.push(makeEntry(file, {
+				flags: cd.getUint16(o + 8, true), method: cd.getUint16(o + 10, true),
+				csize: cd.getUint32(o + 20, true), usize: cd.getUint32(o + 24, true), lho: cd.getUint32(o + 42, true),
+				name: dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + o + 46, nlen)),
+			}));
+			o += 46 + nlen + xlen + clen;
+		}
+		return entries;
+	}
+
+	// ---- decide which pack folder(s) a zip contains ----
+	function cleanSegment(s) { return s.replace(/[\u0000-\u001f\\:*?"<>|]/g, '_').trim(); }
+
+	function planPacks(entries, zipName) {
+		const items = [];
+		for (const e of entries) {
+			if (e.isDir) continue;
+			const path = e.name.replace(/\\/g, '/');
+			if (JUNK_RE.test(path)) continue;
+			const parts = path.split('/').filter(function (x) { return x !== '' && x !== '.'; });
+			if (!parts.length || parts.indexOf('..') !== -1) continue; // never allow paths that climb out of the pack folder
+			items.push({ entry: e, parts: parts.map(cleanSegment) });
+		}
+		const packs = new Map();
+		function add(name, rel, entry) {
+			if (!name || !rel.length) return;
+			if (!packs.has(name)) packs.set(name, []);
+			packs.get(name).push({ rel: rel.join('/'), entry: entry });
+		}
+		const isPV = function (s) { return s.toLowerCase() === 'packs_voice'; };
+		const wrapped = items.filter(function (it) { return it.parts.slice(0, -1).some(isPV); });
+		if (wrapped.length) {
+			// the zip is a copy of the whole packs_voice folder: every folder inside it is a pack
+			for (const it of wrapped) {
+				const rest = it.parts.slice(it.parts.findIndex(isPV) + 1);
+				if (rest.length >= 2) add(rest[0], rest.slice(1), it.entry);
+			}
+		} else if (items.some(function (it) { return it.parts.length === 1; })) {
+			// clips sit loose at the top of the zip: the zip itself is the pack, named after the file
+			const name = cleanSegment(zipName.replace(/\.zip$/i, '').replace(/\s*\(\d+\)$/, '')) || 'Imported Voice Pack';
+			for (const it of items) add(name, it.parts, it.entry);
+		} else {
+			// otherwise each top-level folder is its own pack
+			for (const it of items) add(it.parts[0], it.parts.slice(1), it.entry);
+		}
+		return packs;
+	}
+
+	// ---- the import itself ----
+	let busy = false;
+	async function importZips(files) {
+		if (busy) { toast('An import is already running, please wait for it to finish.', 'info', 4000); return; }
+		busy = true;
+		try {
+			let eng = null;
+			try { eng = engine; } catch (e) { /* engine not created yet */ }
+			if (!eng || !eng.rtenv) throw new Error('The game is still loading. Try again once the main menu is showing.');
+
+			let gameDir = capturedGameDir;
+			if (!gameDir) { try { gameDir = await discoverGameDirFromStorage(); } catch (e) { /* fall through */ } }
+			if (!gameDir) gameDir = GAME_DIR_FALLBACK;
+
+			const imported = [], problems = [], saved = [];
+			for (const file of files) {
+				toast('Reading ' + file.name + '...', 'info');
+				let packs;
+				try { packs = planPacks(await readZip(file), file.name); } catch (e) { problems.push(file.name + ': ' + (e && e.message ? e.message : e)); continue; }
+				for (const [packName, list] of packs) {
+					const clips = list.filter(function (x) { return AUDIO_RE.test(x.rel); }).length;
+					if (!clips) { problems.push('"' + packName + '" has no voice clips (.wav, .mp3 or .ogg), so it was skipped.'); continue; }
+					let n = 0;
+					try {
+						for (const item of list) {
+							const data = await item.entry.read();
+							const path = gameDir + '/packs_voice/' + packName + '/' + item.rel;
+							eng.copyToFS(path, data);
+							saved.push({ path: path, data: data });
+							if (++n % 10 === 0 || n === list.length) toast('Importing "' + packName + '"... ' + n + '/' + list.length, 'info');
+						}
+						imported.push('"' + packName + '" (' + clips + (clips === 1 ? ' clip)' : ' clips)'));
+					} catch (e) { problems.push('"' + packName + '": ' + (e && e.message ? e.message : e)); }
+				}
+				if (!packs.size) problems.push(file.name + ': no voice pack found inside.');
+			}
+
+			let notSaved = false;
+			if (saved.length) {
+				try { await persistFiles(saved); } catch (e) { notSaved = true; console.warn('Could not save imported packs to browser storage:', e); }
+			}
+
+			window.customPackLoaded = imported.length > 0;
+			window.customPackName = files.map(function (f) { return f.name; }).join(', ');
+			let msg = '';
+			if (imported.length) {
+				msg = 'Imported ' + imported.join(', ') + '.\nGo back and open a voice pack screen again to see ' + (imported.length === 1 ? 'it' : 'them') + '.';
+				if (notSaved) msg += '\nCould not save to browser storage, so ' + (imported.length === 1 ? 'it' : 'they') + ' will be gone after a reload.';
+			}
+			if (problems.length) msg += (msg ? '\n\n' : '') + 'Problems:\n' + problems.join('\n');
+			toast(msg || 'Nothing was imported.', imported.length && !notSaved && !problems.length ? 'ok' : 'error', imported.length && !problems.length && !notSaved ? 15000 : 0);
+		} catch (err) {
+			console.error('Voice pack import failed:', err);
+			window.customPackLoaded = false;
+			toast('Voice pack import failed: ' + (err && err.message ? err.message : err), 'error');
+		} finally {
+			busy = false;
+		}
+	}
+
+	function showChooser(input) {
+		// Browsers only open a file picker straight after a real click. The game calls us a moment
+		// after its click, which Chrome can refuse, so in that case show a button the player can press.
+		const back = document.createElement('div');
+		back.style.cssText = 'position:fixed;inset:0;z-index:99998;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;';
+		const box = document.createElement('div');
+		box.style.cssText = 'background:#2b3a47;color:#fff;font:16px/1.5 sans-serif;padding:24px 28px;border-radius:12px;text-align:center;box-shadow:0 6px 28px rgba(0,0,0,.6);max-width:90vw;';
+		box.innerHTML = '<div style="margin-bottom:16px;font-size:18px">Import a voice pack</div>';
+		const pick = document.createElement('button');
+		pick.textContent = 'Choose voice pack .zip...';
+		pick.style.cssText = 'font:inherit;padding:10px 18px;margin:0 6px;border:0;border-radius:8px;background:#4fb3c8;color:#082c36;cursor:pointer;';
+		const cancel = document.createElement('button');
+		cancel.textContent = 'Cancel';
+		cancel.style.cssText = 'font:inherit;padding:10px 18px;margin:0 6px;border:0;border-radius:8px;background:#55626d;color:#fff;cursor:pointer;';
+		const close = function () { if (back.parentNode) back.parentNode.removeChild(back); };
+		pick.addEventListener('click', function () { close(); input.click(); });
+		cancel.addEventListener('click', function () { close(); if (input.parentNode) input.parentNode.removeChild(input); });
+		box.appendChild(pick); box.appendChild(cancel); back.appendChild(box);
+		document.body.appendChild(back);
+	}
+
+	window.loadCustomVoicePack = function () {
+		const input = document.createElement('input');
+		input.type = 'file';
+		input.accept = '.zip,application/zip,application/x-zip-compressed';
+		input.multiple = true;
+		input.style.display = 'none';
+		document.body.appendChild(input);
+		input.addEventListener('change', function () {
+			const files = Array.from(input.files || []);
+			if (input.parentNode) input.parentNode.removeChild(input);
+			if (files.length) importZips(files);
+		});
+		input.addEventListener('cancel', function () { if (input.parentNode) input.parentNode.removeChild(input); });
+		const active = navigator.userActivation ? navigator.userActivation.isActive : true;
+		if (active) {
+			try { input.click(); return; } catch (e) { /* fall through to the button */ }
+		}
+		showChooser(input);
+	};
+})();
+
+// ---- Microphone helper ----
+// The game asks the browser for "the" microphone once with getUserMedia({audio:true}), which means the
+// browser's default device, and never looks again. This helper sits in between: it watches every
+// microphone on the device, feeds the game whichever one you are actually talking into, follows
+// headsets being plugged in or out, and shows a small level meter. If anything goes wrong it falls back
+// to the plain browser microphone, exactly as before.
+(function () {
+	const md = navigator.mediaDevices;
+	const AC = window.AudioContext || window.webkitAudioContext;
+	if (!md || !md.getUserMedia || !AC) return;
+	const origGUM = md.getUserMedia.bind(md);
+	const SPEAK = 0.03, QUIET = 0.006, SWITCH_AFTER_MS = 450, MIN_HOLD_MS = 3000;
+	let session = null, helpEl = null, helpTimer = 0;
+
+	function showHelp(msg) {
+		if (!helpEl) {
+			helpEl = document.createElement('div');
+			helpEl.style.cssText = 'position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:99999;max-width:min(92vw,560px);padding:12px 18px;border-radius:10px;background:#8a3340;color:#fff;font:15px/1.45 sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.45);cursor:pointer;';
+			helpEl.addEventListener('click', function () { helpEl.style.display = 'none'; });
+			document.body.appendChild(helpEl);
+		}
+		helpEl.textContent = msg; helpEl.style.display = 'block';
+		clearTimeout(helpTimer); helpTimer = setTimeout(function () { helpEl.style.display = 'none'; }, 20000);
+	}
+	function explain(e) {
+		const n = e && e.name;
+		if (n === 'NotAllowedError' || n === 'SecurityError') return 'The microphone is blocked. Click the lock (or tune) icon in the address bar, set Microphone to Allow, then reload the page.';
+		if (n === 'NotFoundError' || n === 'OverconstrainedError') return 'No microphone was found. Plug one in (or check your system sound settings) and try again.';
+		if (n === 'NotReadableError') return 'The microphone is busy or unavailable. Close other apps or tabs that are using it and try again.';
+		return null;
+	}
+	const niceLabel = function (l) { return (l || 'Microphone').replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*/i, '').replace(/^(default|communications)\s*-\s*/i, ''); };
+
+	async function inputGroups() {
+		const list = (await md.enumerateDevices()).filter(function (d) { return d.kind === 'audioinput'; });
+		const groups = new Map();
+		for (const d of list) {
+			const key = d.groupId || d.deviceId;
+			if (!groups.has(key)) groups.set(key, { key: key, id: null, label: '', isDefault: false });
+			const g = groups.get(key);
+			if (d.deviceId === 'default') { g.isDefault = true; if (!g.label) g.label = d.label; }
+			else if (d.deviceId !== 'communications' && !g.id) { g.id = d.deviceId; g.label = d.label || g.label; }
+			else if (d.deviceId === 'communications' && !g.label) g.label = d.label;
+		}
+		return Array.from(groups.values()).map(function (g) { if (!g.id) g.id = g.isDefault ? 'default' : null; return g; }).filter(function (g) { return g.id; });
+	}
+
+	async function startSession() {
+		stopSession();
+		const first = await origGUM({ audio: true }); // asks for permission; throws if blocked
+		const ctx = new AC({ latencyHint: 'interactive' });
+		try { await ctx.resume(); } catch (e) { /* ignore */ }
+		if (ctx.state !== 'running') { try { ctx.close(); } catch (e) {} return first; } // can't help: hand over the plain stream
+		const dest = ctx.createMediaStreamDestination();
+		const out = ctx.createGain(); out.connect(dest);
+		const outAn = ctx.createAnalyser(); outAn.fftSize = 1024; out.connect(outAn); const outBuf = new Float32Array(1024); let outPeak = 0; // what the game actually receives
+		const s = { ctx: ctx, dest: dest, out: out, cands: new Map(), active: null, locked: false, lastSwitch: -Infinity, quietSince: 0, timer: 0, dead: false, firstStream: first, ui: null, onChange: null };
+		session = s;
+
+		const firstTrack = first.getAudioTracks()[0];
+		const firstId = firstTrack && firstTrack.getSettings ? firstTrack.getSettings().deviceId : null;
+		function attach(key, label, stream, id) {
+			const src = ctx.createMediaStreamSource(stream);
+			const an = ctx.createAnalyser(); an.fftSize = 1024; src.connect(an);
+			s.cands.set(key, { key: key, id: id, label: niceLabel(label), stream: stream, src: src, an: an, buf: new Float32Array(an.fftSize), level: 0, peak: 0 });
+		}
+		async function refresh() {
+			let groups = [];
+			try { groups = await inputGroups(); } catch (e) { /* keep what we have */ }
+			if (s.dead) return;
+			const seen = new Set();
+			for (const g of groups) {
+				seen.add(g.key);
+				if (s.cands.has(g.key)) continue;
+				try {
+					let st;
+					if (s.cands.size === 0 && (g.id === firstId || g.isDefault || groups.length === 1)) st = first; // reuse the permission stream
+					else st = await origGUM({ audio: { deviceId: { exact: g.id } } });
+					if (s.dead) { st.getTracks().forEach(function (t) { t.stop(); }); return; }
+					attach(g.key, g.label, st, g.id);
+					if (st === first) s.cands.get(g.key).isFirst = true;
+					if (g.isDefault) s.cands.get(g.key).isDefault = true;
+				} catch (e) { /* this device can't be opened right now, skip it */ }
+			}
+			for (const [k, c] of Array.from(s.cands)) {
+				if (groups.length && !seen.has(k)) { // unplugged
+					try { c.src.disconnect(); } catch (e) {}
+					if (c.stream !== first) c.stream.getTracks().forEach(function (t) { t.stop(); });
+					s.cands.delete(k);
+					if (s.active === c) s.active = null;
+				}
+			}
+			if (!s.cands.size) { attach('first', firstTrack ? firstTrack.label : 'Microphone', first, firstId); }
+			if (!s.active) route(Array.from(s.cands.values()).find(function (c) { return c.isDefault; }) || s.cands.values().next().value, false);
+			render();
+		}
+		function route(c, manual) {
+			if (!c || s.active === c) return;
+			const hadOne = !!s.active;
+			if (s.active) { try { s.active.src.disconnect(s.out); } catch (e) {} }
+			c.src.connect(s.out);
+			s.active = c; s.quietSince = 0;
+			if (hadOne) s.lastSwitch = performance.now(); // the first pick never delays an automatic switch
+			if (manual) s.locked = true;
+			render();
+		}
+		function render() {
+			if (!s.ui) {
+				const el = document.createElement('div');
+				el.style.cssText = 'position:fixed;left:50%;top:4px;transform:translateX(-50%);z-index:99990;display:flex;align-items:center;gap:8px;padding:3px 12px;border-radius:12px;background:rgba(20,30,40,.62);color:#fff;font:12px/1.4 sans-serif;cursor:pointer;user-select:none;';
+				el.title = 'Microphone in use. Click to switch to the next microphone.';
+				const lab = document.createElement('span'); const bar = document.createElement('span');
+				bar.style.cssText = 'display:inline-block;width:60px;height:6px;border-radius:3px;background:rgba(255,255,255,.2);overflow:hidden;';
+				const fill = document.createElement('span'); fill.style.cssText = 'display:block;height:100%;width:0;background:#6ee7a0;'; bar.appendChild(fill);
+				el.appendChild(lab); el.appendChild(bar); document.body.appendChild(el);
+				el.addEventListener('click', function () {
+					const all = Array.from(s.cands.values()); if (all.length < 2) return;
+					route(all[(all.indexOf(s.active) + 1) % all.length], true);
+				});
+				s.ui = { el: el, lab: lab, fill: fill };
+			}
+			const n = s.cands.size;
+			s.ui.lab.textContent = '\uD83C\uDFA4 ' + (s.active ? s.active.label : 'Microphone') + (n > 1 ? ' (' + n + ' mics)' : '') + (s.locked ? ' \uD83D\uDD12' : '');
+		}
+		function tick() {
+			if (s.dead) return;
+			const tr = dest.stream.getAudioTracks()[0];
+			if (!tr || tr.readyState === 'ended') { stopSession(); return; } // the game switched the mic off
+			const now = performance.now();
+			for (const c of s.cands.values()) {
+				c.an.getFloatTimeDomainData(c.buf);
+				let sum = 0; for (let i = 0; i < c.buf.length; i++) sum += c.buf[i] * c.buf[i];
+				c.level = Math.sqrt(sum / c.buf.length);
+				c.peak = Math.max(c.level, c.peak * 0.9);
+			}
+			outAn.getFloatTimeDomainData(outBuf); let os = 0; for (let i = 0; i < outBuf.length; i++) os += outBuf[i] * outBuf[i]; outPeak = Math.max(Math.sqrt(os / outBuf.length), outPeak * 0.9);
+			if (s.ui && s.active) s.ui.fill.style.width = Math.min(100, Math.round(outPeak * 600)) + '%';
+			if (s.locked || !s.active || s.cands.size < 2) return;
+			// the current mic is silent but another one clearly hears someone talking: switch to it
+			let loud = null;
+			for (const c of s.cands.values()) if (c !== s.active && c.peak > SPEAK && (!loud || c.peak > loud.peak)) loud = c;
+			if (loud && s.active.peak < QUIET) {
+				if (!s.quietSince) s.quietSince = now;
+				if (now - s.quietSince > SWITCH_AFTER_MS && now - s.lastSwitch > MIN_HOLD_MS) route(loud, false);
+			} else s.quietSince = 0;
+		}
+		let prevDefault = null;
+		s.onChange = async function () { // headset plugged in/out etc.
+			const known = new Set(s.cands.keys());
+			await refresh();
+			if (s.dead || s.locked) return;
+			const added = Array.from(s.cands.values()).filter(function (c) { return !known.has(c.key); });
+			const def = Array.from(s.cands.values()).find(function (c) { return c.isDefault; });
+			const defKey = def ? def.key : null;
+			if (added.length) route(added[added.length - 1], false); // a mic was just plugged in: use it
+			else if (prevDefault && defKey && defKey !== prevDefault && def) route(def, false); // the system default mic changed: follow it
+			prevDefault = defKey;
+		};
+		await refresh();
+		const d0 = Array.from(s.cands.values()).find(function (c) { return c.isDefault; });
+		prevDefault = d0 ? d0.key : null;
+		md.addEventListener('devicechange', s.onChange);
+		s.timer = setInterval(tick, 100);
+		return dest.stream;
+	}
+
+	function stopSession() {
+		const s = session; if (!s) return;
+		session = null; s.dead = true;
+		clearInterval(s.timer);
+		if (s.onChange) md.removeEventListener('devicechange', s.onChange);
+		for (const c of s.cands.values()) { try { c.src.disconnect(); } catch (e) {} c.stream.getTracks().forEach(function (t) { t.stop(); }); }
+		if (s.firstStream) s.firstStream.getTracks().forEach(function (t) { t.stop(); });
+		try { s.ctx.close(); } catch (e) {}
+		if (s.ui && s.ui.el.parentNode) s.ui.el.parentNode.removeChild(s.ui.el);
+	}
+
+	md.getUserMedia = async function (c) {
+		if (!(c && c.audio === true && !c.video)) return origGUM(c); // only the game's plain microphone request is handled here
+		try { return await startSession(); }
+		catch (e) {
+			stopSession();
+			const msg = explain(e);
+			if (msg) { showHelp(msg); throw e; }
+			console.warn('Microphone helper failed, using the plain microphone instead:', e);
+			return origGUM(c);
+		}
+	};
+})();
+		</script>
+		<script>
+(function () {
+	const CHUNKED_ASSET_COUNTS = {
+		'index.pck': 7,
+		'index.wasm': 3,
+	};
+	const originalFetch = window.fetch.bind(window);
+
+	// Streams the chunks one after another instead of merging them into one big
+	// buffer first. This halves peak memory use (important on phones/tablets).
+	async function mergeChunkedAsset(assetName, requestUrl) {
+		const assetUrl = new URL(requestUrl, window.location.href);
+		const totalParts = CHUNKED_ASSET_COUNTS[assetName];
+		const sep = assetName.replace('.', '_'); // also accept index_pck.000 / index_wasm.000
+
+		async function openChunk(index) {
+			const suffix = String(index).padStart(3, '0');
+			if (window.__localFiles) {
+				const f = window.__findLocal(`${assetName}.${suffix}`);
+				if (!f) throw new Error(`Missing file '${assetName}.${suffix}' in the folder you selected.`);
+				return { body: f.stream() };
+			}
+			const candidates = [`${assetName}.${suffix}`, `${sep}.${suffix}`];
+			for (const chunkName of candidates) {
+				const r = await originalFetch(new URL(chunkName, assetUrl).href);
+				if (r.ok) return r;
+			}
+			throw new Error(`Failed loading chunk '${candidates[0]}' (also tried '${candidates[1]}'). Is it uploaded next to the HTML?`);
+		}
+
+		let index = 0;
+		let reader = null;
+		const stream = new ReadableStream({
+			async pull(controller) {
+				try {
+					while (true) {
+						if (!reader) {
+							if (index >= totalParts) { controller.close(); return; }
+							reader = (await openChunk(index)).body.getReader();
+							index += 1;
+						}
+						const { done, value } = await reader.read();
+						if (done) { reader = null; continue; }
+						controller.enqueue(value);
+						return;
+					}
+				} catch (err) {
+					controller.error(err);
+				}
+			},
+			cancel() { if (reader) reader.cancel(); },
+		});
+
+		const headers = {
+			'Content-Type': assetName.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream',
+		};
+		try {
+			const size = GODOT_CONFIG.fileSizes[assetName];
+			if (size) headers['Content-Length'] = String(size);
+		} catch (e) { /* config not available yet; progress bar will be indeterminate */ }
+		return new Response(stream, { status: 200, statusText: 'OK', headers });
+	}
+
+	window.fetch = async function (input, init) {
+		const requestUrl = typeof input === 'string' ? input : input instanceof Request ? input.url : input;
+		if (!requestUrl || typeof requestUrl !== 'string') {
+			return originalFetch(input, init);
+		}
+		const parsed = new URL(requestUrl, window.location.href);
+		const assetName = parsed.pathname.split('/').pop();
+		if (assetName in CHUNKED_ASSET_COUNTS) {
+			return mergeChunkedAsset(assetName, requestUrl);
+		}
+		return originalFetch(input, init);
+	};
+}());
+		</script>
+		<style>
+html, body, #canvas {
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+body {
+	color: white;
+	background-color: black;
+	overflow: hidden;
+	touch-action: none;
+}
+
+#canvas {
+	display: block;
+}
+
+#canvas:focus {
+	outline: none;
+}
+
+#status, #status-splash, #status-progress {
+	position: absolute;
+	left: 0;
+	right: 0;
+}
+
+#status, #status-splash {
+	top: 0;
+	bottom: 0;
+}
+
+#status {
+	background-color: #242424;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: center;
+	visibility: hidden;
+}
+
+#status-splash {
+	max-height: 100%;
+	max-width: 100%;
+	margin: auto;
+}
+
+#status-splash.show-image--false {
+	display: none;
+}
+
+#status-splash.fullsize--true {
+	height: 100%;
+	width: 100%;
+	object-fit: contain;
+}
+
+#status-splash.use-filter--false {
+	image-rendering: pixelated;
+}
+
+#status-progress, #status-notice {
+	display: none;
+}
+
+#status-progress {
+	bottom: 10%;
+	width: 50%;
+	margin: 0 auto;
+}
+
+#status-notice {
+	background-color: #5b3943;
+	border-radius: 0.5rem;
+	border: 1px solid #9b3943;
+	color: #e0e0e0;
+	font-family: 'Noto Sans', 'Droid Sans', Arial, sans-serif;
+	line-height: 1.3;
+	margin: 0 2rem;
+	overflow: hidden;
+	padding: 1rem;
+	text-align: center;
+	z-index: 1;
+}
+		</style>
+		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+	</head>
+	<body>
+		<canvas id="canvas">
+			Your browser does not support the canvas tag.
+		</canvas>
+
+		<noscript>
+			Your browser does not support JavaScript.
+		</noscript>
+
+		<div id="status">
+			<img id="status-splash" class="show-image--false fullsize--true use-filter--true" src="index.png" alt="">
+			<progress id="status-progress"></progress>
+			<div id="status-notice"></div>
+		</div>
+
+		<script src="index.js"></script>
+		<script>
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":113736432,"index.wasm":52126319},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_THREADS_ENABLED = false;
+if (typeof Engine === 'undefined') {
+	window.__showDiag('index.js did not load, so the game engine is missing.\nCheck that index.js is in the same folder and that you are serving over http.');
+	throw new Error('Godot Engine not loaded');
+}
+const engine = new Engine(GODOT_CONFIG);
+
+(function () {
+	const statusOverlay = document.getElementById('status');
+	const statusProgress = document.getElementById('status-progress');
+	const statusNotice = document.getElementById('status-notice');
+
+	let initializing = true;
+	let statusMode = '';
+
+	function setStatusMode(mode) {
+		if (statusMode === mode || !initializing) {
+			return;
+		}
+		if (mode === 'hidden') {
+			statusOverlay.remove();
+			initializing = false;
+			return;
+		}
+		statusOverlay.style.visibility = 'visible';
+		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
+		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
+		statusMode = mode;
+	}
+
+	function setStatusNotice(text) {
+		while (statusNotice.lastChild) {
+			statusNotice.removeChild(statusNotice.lastChild);
+		}
+		const lines = text.split('\n');
+		lines.forEach((line) => {
+			statusNotice.appendChild(document.createTextNode(line));
+			statusNotice.appendChild(document.createElement('br'));
+		});
+	}
+
+	function displayFailureNotice(err) {
+		console.error(err);
+		if (err instanceof Error) {
+			setStatusNotice(err.message);
+		} else if (typeof err === 'string') {
+			setStatusNotice(err);
+		} else {
+			setStatusNotice('An unknown error occurred.');
+		}
+		setStatusMode('notice');
+		initializing = false;
+	}
+
+	const missing = Engine.getMissingFeatures({
+		threads: GODOT_THREADS_ENABLED,
+	});
+
+	if (missing.length !== 0) {
+		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
+			let serviceWorkerRegistrationPromise;
+			try {
+				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
+			} catch (err) {
+				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
+			}
+			// There's a chance that installing the service worker would fix the issue
+			Promise.race([
+				serviceWorkerRegistrationPromise.then((registration) => {
+					if (registration != null) {
+						return Promise.reject(new Error('Service worker already exists.'));
+					}
+					return registration;
+				}).then(() => engine.installServiceWorker()),
+				// For some reason, `getRegistration()` can stall
+				new Promise((resolve) => {
+					setTimeout(() => resolve(), 2000);
+				}),
+			]).then(() => {
+				// Reload if there was no error.
+				window.location.reload();
+			}).catch((err) => {
+				console.error('Error while registering service worker:', err);
+			});
+		} else {
+			// Display the message as usual
+			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
+			displayFailureNotice(missingMsg + missing.join('\n'));
+		}
+	} else {
+		setStatusMode('progress');
+		if (window.__needLocalPick) { window.__buildPicker(); }
+		(window.__needLocalPick ? window.__localReady : Promise.resolve()).then(() => engine.startGame({
+			'onProgress': function (current, total) {
+				if (current > 0 && total > 0) {
+					statusProgress.value = current;
+					statusProgress.max = total;
+				} else {
+					statusProgress.removeAttribute('value');
+					statusProgress.removeAttribute('max');
+				}
+			},
+		})).then(() => {
+			setStatusMode('hidden');
+		}, displayFailureNotice);
+	}
+}());
+		</script>
+	</body>
+</html>
+
